@@ -25,6 +25,7 @@ def load_flatten_config() -> tuple[dict, dict]:
 
 CFG, HYGIENE_PATS = load_flatten_config()
 MAX_CHAPTER_BYTES = CFG.get("max_chapter_bytes", 40000)
+PACK_TARGET_BYTES = CFG.get("pack_target_bytes", 32768)
 MIN_CHAPTER_CHARS = CFG.get("min_chapter_chars", 80)
 MIN_CHARS_PER_PAGE_OCR = CFG.get("min_chars_per_page_ocr", 50)
 SINGLE_AGENT_MAX_BYTES = CFG.get("single_agent_max_bytes", 81920)
@@ -43,7 +44,13 @@ PRIVATE_KEY_RX = re.compile(HYGIENE_PATS.get("private_key", r"-----BEGIN [A-Z0-9
 TW_MOBILE_RX = re.compile(HYGIENE_PATS.get("tw_phone", r"(?<!\d)09\d{2}[-\s]?\d{3}[-\s]?\d{3}(?!\d)"))
 DISCLAIMER_FOOTER_RX = re.compile(r"^(?:(?:\d+\s+)?©\s*\d{4}\s+.*(?:All rights reserved|affiliates).*|All rights reserved\..*|.*prides itself on its reputation for independence.*|\*All trademarks are the property of their respective owners.*)$", re.I)
 STRUCT_SOLO_RX = re.compile(r"^(?:Module|Lesson|Chapter|Section|Domain|Unit)\s+[0-9A-Z]+$", re.I)
-STRUCT_SOLO_RX = re.compile(r"^(?:Module|Lesson|Chapter|Section|Domain|Unit)\s+[0-9A-Z]+$", re.I)
+LABEL_RX = re.compile(r"^(?:Description|Rationale(?: Statement)?|Impact(?: Statement)?|Audit(?: Procedure)?|Remediation(?: Procedure)?|Default Value|References|Additional Information|Profile Applicability|CIS Controls):$")
+NUM_TITLE_RX = re.compile(r"^\d+(?:\.\d+){2,}\s+\S")
+STEP_RX = re.compile(r"^\d+\.\s")
+BULLET_RX = re.compile(r"^[•●▪]\s*")
+SUB_BULLET_RX = re.compile(r"^o\s+\S")
+CODE_START_RX = re.compile(r"^(?:\$\w|(?:Get|Set|New|Remove|Add|Connect|Disconnect|Invoke|Select|Import|Export|Install|Update|Test|Write|Start|Stop)-[A-Z]\w+)")
+PROSE_RX = re.compile(r"^[A-Z][a-z]+:?\s+[A-Za-z][\w,'’-]*\s+\w+\s+\w+")
 
 
 HOME_STR = str(Path.home())
@@ -84,7 +91,7 @@ def normalize_cjk_spacing(text: str) -> str:
 def is_valid_heading(line: str) -> bool:
     """Check if a line is a structural chapter/section heading rather than a sentence."""
     s = line.strip()
-    if not s or len(s) > 65 or s.endswith(("。", "，", ",", ";", "；", "、", "：", ":")):
+    if not s or len(s) > (140 if s.startswith("#") else 65) or s.endswith((".", "。", "，", ",", ";", "；", "、", "：", ":")):
         return False
     return not TOC_DOT_LEADER_RX.search(s) and bool(HEADING_RX.match(s))
 
@@ -116,12 +123,51 @@ def strip_running_headers_and_toc(pages: list[str]) -> list[str]:
     return [c for c in cleaned if c]
 
 
+def to_markdown(text: str) -> str:
+    """Convert plain PDF text into Markdown: field labels, numbered titles, bullets, and fenced PowerShell blocks."""
+    out: list[str] = []
+    in_code = in_list = False
+    for ln in (raw.strip() for raw in re.sub(r"(?<=[a-z])TM\b", "™", text).splitlines()):
+        if in_code and (LABEL_RX.match(ln) or STEP_RX.match(ln) or BULLET_RX.match(ln) or NUM_TITLE_RX.match(ln) or PROSE_RX.match(ln)):
+            out.append("```")
+            in_code = False
+        if in_code:
+            out.append(ln)
+        elif LABEL_RX.match(ln):
+            out.append(f"#### {ln[:-1]}")
+            in_list = False
+        elif NUM_TITLE_RX.match(ln):
+            out.append(f"## {ln}")
+            in_list = False
+        elif BULLET_RX.match(ln):
+            out.append("- " + BULLET_RX.sub("", ln))
+            in_list = True
+        elif in_list and SUB_BULLET_RX.match(ln):
+            out.append("  - " + ln[1:].lstrip())
+        elif CODE_START_RX.match(ln):
+            out.extend(["```powershell", ln])
+            in_code = True
+        else:
+            out.append(ln)
+    if in_code:
+        out.append("```")
+    return "\n".join(out)
+
+
 def unwrap_broken_lines(text: str) -> str:
-    """Rejoin mid-sentence PDF line wraps while preserving paragraphs, headings, lists, and tables."""
+    """Rejoin mid-sentence PDF line wraps while preserving paragraphs, headings, lists, tables, and fenced code."""
     raw_lines = text.splitlines()
     out: list[str] = []
+    in_fence = False
     for raw_ln in raw_lines:
         ln = raw_ln.strip()
+        if ln.startswith("```"):
+            in_fence = not in_fence
+            out.append(ln)
+            continue
+        if in_fence:
+            out.append(ln)
+            continue
         if not ln:
             if out and out[-1] != "":
                 out.append("")
@@ -132,7 +178,7 @@ def unwrap_broken_lines(text: str) -> str:
         is_struct = any(ln.startswith(p) for p in ("#", ">", "|", "```", "---")) or bool(MD_BLOCK_RX.match(ln)) or is_valid_heading(ln)
         prev = out[-1] if (out and out[-1] != "") else ""
         prev_struct = any(prev.startswith(p) for p in ("#", ">", "|", "```", "---")) or is_valid_heading(prev)
-        can_join = bool(prev) and not is_struct and not prev_struct and not prev.endswith((".", ":", "!", "?", ";", "。", "！", "？", "；", "：")) and (ln[0].islower() or prev.endswith("-") or (len(prev) >= 28 and "\u4e00" <= ln[0] <= "\u9fff"))
+        can_join = bool(prev) and not is_struct and not prev_struct and not prev.endswith((".", ":", "!", "?", ";", "。", "！", "？", "；", "：")) and (ln[0].islower() or prev.endswith("-") or len(prev) >= (28 if "\u4e00" <= ln[0] <= "\u9fff" else 50))
         if can_join:
             sep = "" if ("\u4e00" <= prev[-1] <= "\u9fff" and "\u4e00" <= ln[0] <= "\u9fff") else " "
             out[-1] += sep + ln
@@ -160,7 +206,7 @@ def extract_pdf(path: Path) -> tuple[str, dict]:
             "message": f"Average character density ({avg_chars} chars/page < {MIN_CHARS_PER_PAGE_OCR}) indicates a scanned PDF.",
             **meta,
         }
-    full_text = unwrap_broken_lines("\n".join(strip_running_headers_and_toc(raw_pages)))
+    full_text = unwrap_broken_lines(to_markdown("\n".join(strip_running_headers_and_toc(raw_pages))))
     return full_text, meta
 
 
@@ -274,14 +320,48 @@ def merge_and_split_headings(lines: list[str], heading_indices: list[int]) -> li
     return raw_sections
 
 
+def pack_small_sections(sections: list[tuple[str, str]], target_bytes: int = PACK_TARGET_BYTES) -> list[tuple[str, str, list[str]]]:
+    """Pack adjacent small sections into <= target_bytes bundles while recording sub_headings."""
+    if target_bytes <= 0 or len(sections) <= 1:
+        return [(t, b, [t]) for t, b in sections]
+
+    packed: list[tuple[str, str, list[str]]] = []
+    buf_titles: list[str] = []
+    buf_parts: list[str] = []
+    buf_bytes = 0
+
+    def flush():
+        if not buf_parts:
+            return
+        if len(buf_parts) == 1:
+            packed.append((buf_titles[0], buf_parts[0].split("\n", 1)[1].lstrip() if buf_parts[0].startswith("## ") else buf_parts[0], list(buf_titles)))
+        else:
+            bundle_title = f"{buf_titles[0]} (+{len(buf_titles) - 1} sections)"
+            packed.append((bundle_title, "\n\n---\n\n".join(buf_parts), list(buf_titles)))
+
+    for title, body in sections:
+        block = f"## {title}\n{body.strip()}".strip()
+        blk_bytes = len(block.encode("utf-8")) + 7
+        if buf_parts and buf_bytes + blk_bytes > target_bytes:
+            flush()
+            buf_titles, buf_parts, buf_bytes = [], [], 0
+        buf_titles.append(title)
+        buf_parts.append(block)
+        buf_bytes += blk_bytes
+
+    flush()
+    return packed
+
+
 def segment_chapters(text: str, redact: bool = True) -> list[dict]:
     """Segment cleaned document text into chapter dicts without dropping short sections."""
     text = sanitize_sensitive_text(text, redact=redact)
     lines = text.splitlines()
     heading_indices = non_fenced_indices(lines, is_valid_heading)
     raw_sections = split_oversized_section("Full Document", text.strip()) if not heading_indices else merge_and_split_headings(lines, heading_indices)
+    bundled_sections = pack_small_sections(raw_sections)
     chapters = []
-    for i, (title, body) in enumerate(raw_sections, 1):
+    for i, (title, body, sub_headings) in enumerate(bundled_sections, 1):
         safe_slug = re.sub(r'[\\/*?:"<>|#\s]+', "_", title).strip("_")[:45].strip("_") or f"section_{i:02d}"
         full_md = f"# {title}\n\n{body.strip()}\n"
         chapters.append({
@@ -291,6 +371,7 @@ def segment_chapters(text: str, redact: bool = True) -> list[dict]:
             "chars": len(full_md),
             "bytes": len(full_md.encode("utf-8")),
             "est_tokens": len(full_md) // 3,
+            "sub_headings": sub_headings,
             "content": full_md,
         })
     return chapters
